@@ -35,6 +35,11 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the full
+# BSD-3-Clause license text.
+
 """Decode Leica Microsystems compressed memory blocks."""
 
 from libc.stdint cimport uint8_t
@@ -53,7 +58,6 @@ def lms_decode(const uint8_t[::1] data):
     Decoding decompresses the stream, restores any reduced bit depth, and
     cumulatively adds differences within each group. The exact LMSCOMPRESSED
     block format and its correspondence to this method remain unverified.
-
 
     """
     raise NotImplementedError('compression scheme is patented')
