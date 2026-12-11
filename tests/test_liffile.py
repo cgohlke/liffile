@@ -27,9 +27,13 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Unittests for the liffile package.
 
-:Version: 2026.11.12
+:Version: 2026.12.12
 
 """
 
@@ -2724,15 +2728,16 @@ def test_rgb_pad(memmap: Literal[False, True]) -> None:
 
             _assert_frames(image, data.data)
 
-        # out must have padded row length; returned array excludes padding
-        out = numpy.zeros((531, 532, 3), numpy.uint8)
+        # out has unpadded shape
+        out = numpy.zeros((531, 531, 3), numpy.uint8)
         im = lif.images[1]
         assert isinstance(im, LifImage)
         arr = im.asarray(out=out)
         assert arr.shape == (531, 531, 3)
         assert arr.sum(dtype=numpy.uint64) == 676414
+        assert out.sum(dtype=numpy.uint64) == 676414
 
-        out = numpy.zeros((531, 531, 3), numpy.uint8)
+        out = numpy.zeros((531, 532, 3), numpy.uint8)
         with pytest.raises(ValueError):
             lif.images[1].asarray(out=out)
 
@@ -2750,11 +2755,45 @@ def test_rgb_pad_asarray_first(
     with LifFile(filename, memmap=memmap) as lif:
         image = lif.images[1]
         assert isinstance(image, LifImage)
-        out = numpy.zeros((531, 532, 3), numpy.uint8)
+        out = numpy.zeros((531, 531, 3), numpy.uint8)
         expected = image.asarray(out=out)
         assert array_equal(data, expected)
         assert array_equal(image.frame(), expected)
         assert array_equal(image.frames[0], expected)
+
+
+@pytest.mark.parametrize('memmap', [False, True])
+def test_rgb_pad_bytes(memmap: Literal[False, True]) -> None:
+    """Test read RGB with rows padded by less than one pixel."""
+    filename = DATA / 'zenodo_3896128/f01_c_005_Experiment_006.lif'
+
+    with LifFile(filename, memmap=memmap) as lif:
+        image = lif.images[5]
+        assert isinstance(image, LifImage)
+        assert image.name == 'Image010Snapshot All1'
+        assert image.sizes == {'Y': 910, 'X': 910, 'S': 3}
+        assert image.frames.frame_sizes == image.sizes
+        assert array_equal(image.coords['S'], ['Red', 'Green', 'Blue'])
+
+        # 910 * 3 bytes per row padded to 2732
+        memblock = image.memory_block
+        expected = (
+            numpy.fromfile(
+                filename, numpy.uint8, memblock.size, offset=memblock.offset
+            )
+            .reshape(910, 2732)[:, :2730]
+            .reshape(910, 910, 3)[..., ::-1]
+        )
+
+        data = image.asarray()
+        assert data.shape == (910, 910, 3)
+        assert data.sum(dtype=numpy.uint64) == 7314422
+        assert array_equal(data, expected)
+        assert array_equal(image.asarray(out='memmap'), expected)
+        out = numpy.zeros((910, 910, 3), numpy.uint8)
+        image.asarray(out=out)
+        assert array_equal(out, expected)
+        _assert_frames(image, data)
 
 
 def test_channel_is_lut_inverted(scanmodes_file: pathlib.Path) -> None:
