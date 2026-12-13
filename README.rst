@@ -4,7 +4,7 @@
 Read Leica image files (LIF, LOF, XLIF, XLEF, XLCF, XLLF, and LIFEXT)
 =====================================================================
 
-Liffile is a Python library to read image and metadata from Leica image files:
+Liffile is a Python library to read images and metadata from Leica image files:
 LIF (Leica Image File), LOF (Leica Object File), XLIF (XML Image File),
 XLCF (XML Collection File), XLEF (XML Experiment File), XLLF (XML Folder
 View File), and LIFEXT (Leica Image File Extension). These files are written
@@ -13,7 +13,7 @@ experiments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.11.12
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.14740657 <https://doi.org/10.5281/zenodo.14740657>`_
 
 Quickstart
@@ -36,17 +36,27 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.10, 3.15.2 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
 - `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2026.11.11
   (required for decoding TIFF, JPEG, PNG, and BMP)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.11.12
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12
   (required for reading multi-page TIFF)
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Fix reading RGB images with rows padded by less than one pixel.
+- Require unpadded out shape for stride-aligned RGB images (breaking).
+- Add offset and rowstride parameters to LifMemoryBlock.read_array.
+- Raise LifFileError for invalid XML headers.
+- Log error for unsupported LIF versions and corrupted memory block headers.
+- Update shared code.
+- Improve docstrings.
 
 2026.11.12
 
