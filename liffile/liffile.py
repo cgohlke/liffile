@@ -29,9 +29,13 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Read Leica image files (LIF, LOF, XLIF, XLEF, XLCF, XLLF, and LIFEXT).
 
-Liffile is a Python library to read image and metadata from Leica image files:
+Liffile is a Python library to read images and metadata from Leica image files:
 LIF (Leica Image File), LOF (Leica Object File), XLIF (XML Image File),
 XLCF (XML Collection File), XLEF (XML Experiment File), XLLF (XML Folder
 View File), and LIFEXT (Leica Image File Extension). These files are written
@@ -40,7 +44,7 @@ experiments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.11.12
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.14740657 <https://doi.org/10.5281/zenodo.14740657>`_
 
 Quickstart
@@ -63,17 +67,27 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.10, 3.15.2 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
 - `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2026.11.11
   (required for decoding TIFF, JPEG, PNG, and BMP)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.11.12
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12
   (required for reading multi-page TIFF)
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Fix reading RGB images with rows padded by less than one pixel.
+- Require unpadded out shape for stride-aligned RGB images (breaking).
+- Add offset and rowstride parameters to LifMemoryBlock.read_array.
+- Raise LifFileError for invalid XML headers.
+- Log error for unsupported LIF versions and corrupted memory block headers.
+- Update shared code.
+- Improve docstrings.
 
 2026.11.12
 
@@ -214,7 +228,7 @@ View image and metadata in a LIF file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.11.12'
+__version__ = '2026.12.12'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -229,7 +243,11 @@ __all__ = [
     'LifMemoryBlock',
     'LifMemoryBlockType',
     'LifTileScanInfo',
+    'OutputType',
+    'SelectionType',
+    'SelectionValue',
     '__version__',
+    'create_output',
     'imread',
     'xml2dict',
 ]
@@ -258,6 +276,8 @@ from urllib.parse import unquote
 from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
+import numpy
+
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Iterator
     from types import TracebackType
@@ -267,11 +287,9 @@ if TYPE_CHECKING:
     from tifffile import TiffFile
     from xarray import DataArray
 
-    OutputType = str | IO[bytes] | NDArray[Any] | None
-    SelectionValue = int | slice | Sequence[int] | None
-    SelectionType = dict[str, SelectionValue]
-
-import numpy
+type OutputType = str | os.PathLike[Any] | IO[bytes] | NDArray[Any] | None
+type SelectionValue = int | slice | Sequence[int] | None
+type SelectionType = dict[str, SelectionValue]
 
 try:
     import imagecodecs
@@ -321,7 +339,7 @@ def imread(
     out: OutputType = None,
     **kwargs: Any,
 ) -> NDArray[Any] | DataArray:
-    """Return image from file.
+    """Return image from Leica image file as NumPy array.
 
     Dimensions are returned in order stored in file.
 
@@ -330,10 +348,10 @@ def imread(
             Name of Leica image file or seekable binary stream.
         image:
             Index or name of image to return.
-            By default, the first image in the file is returned.
+            By default, return the first image in the file.
         selection:
             Per-dimension selection using case-sensitive dimension codes.
-            If ``None``, return entire image.
+            If ``None`` (default), return entire image.
             Otherwise, a dict mapping dimension names to selection values:
 
             - ``int``: Fixed index.
@@ -349,23 +367,20 @@ def imread(
         squeeze:
             Remove dimensions of length one from images.
         asxarray:
-            Return image data as xarray.DataArray instead of numpy.ndarray.
+            Return image as xarray DataArray instead of NumPy array.
         out:
-            Specifies where to copy image data.
-            If ``None``, create a new NumPy array in main memory.
-            If ``'memmap'``, directly memory-map the image data in the file.
-            If a ``numpy.ndarray``, a writable, initialized array
-            of compatible shape and dtype.
-            If a ``file name`` or ``open file``, create a memory-mapped
-            array in the specified file.
+            Destination for image data.
+            By default, create a new NumPy array.
+            To write into an existing array, pass a writable, initialized
+            NumPy array of compatible shape and dtype.
+            Other options are described in :py:func:`create_output`.
         **kwargs:
-            Optional arguments to :py:meth:`LifImageABC.asarray`,
+            Arguments passed to :py:meth:`LifImageABC.asarray`,
             :py:meth:`LifImageABC.asxarray`, or
             :py:meth:`LifImageFrames.asarray` if ``selection`` is specified.
 
     Returns:
-        :
-            Image data as numpy array or xarray DataArray.
+        Image data.
 
     """
     with LifFile(file, memmap=memmap, squeeze=squeeze) as lif:
@@ -418,21 +433,28 @@ class LifFileType(enum.Enum):
 class BinaryFile:
     """Binary file.
 
-    :Version: 2026.11.1
+    :Version: 2026.12.4
 
     Parameters:
         file:
             File name, seekable binary stream, fsspec OpenFile, or mmap.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
             Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
             ``mmap.mmap`` objects are always accessed directly.
+
+    Raises:
+        TypeError:
+            File is a text stream, or an unsupported type.
+        ValueError:
+            Invalid file name, extension, mode, or stream.
+            File stream is not seekable.
 
     Notes:
         Memory mapping can improve random-access read performance on large
@@ -444,14 +466,7 @@ class BinaryFile:
         or ``set_lock(True)`` was called.
 
         This class is shared (inlined) among many modules, for example,
-        czifile, liffile, sdtfile, orifile, obffile, ptufile, and fbdfile.
-
-    Raises:
-        TypeError:
-            File is a text stream, or an unsupported type.
-        ValueError:
-            Invalid file name, extension, or stream.
-            File stream is not seekable.
+        czifile, liffile, sdtfile, oirfile, obffile, ptufile, and fbdfile.
 
     """
 
@@ -468,7 +483,7 @@ class BinaryFile:
 
     def __init__(
         self,
-        file: str | os.PathLike[str] | IO[bytes],
+        file: str | os.PathLike[str] | IO[bytes] | mmap.mmap,
         /,
         *,
         mode: Literal['r', 'r+'] | None = None,
@@ -510,7 +525,7 @@ class BinaryFile:
                 )
                 raise TypeError(msg)
 
-            self._fh = file
+            self._fh = file  # type: ignore[assignment]
             if not self._is_seekable(self._fh):
                 msg = f'{file=!r} is not seekable'
                 raise ValueError(msg)
@@ -607,7 +622,7 @@ class BinaryFile:
 
     @property
     def dirname(self) -> str:
-        """Directory containing file, or empty string if no path available."""
+        """Directory of file, or empty string if no path is available."""
         return os.path.dirname(self._path)
 
     @property
@@ -621,7 +636,7 @@ class BinaryFile:
 
     @property
     def attrs(self) -> dict[str, Any]:
-        """Selected metadata as dict."""
+        """Selected metadata."""
         return {'name': self.name, 'filepath': self.filepath}
 
     @property
@@ -634,7 +649,7 @@ class BinaryFile:
 
         Parameters:
             enabled:
-                If true, use a threading.RLock, else a no-op lock.
+                If ``True``, use ``threading.RLock``, else use no-op lock.
                 Has no effect when memory-mapped I/O is active.
                 Do not call while other threads access the file.
 
@@ -649,8 +664,10 @@ class BinaryFile:
         """Write bytes to file at given offset.
 
         Parameters:
-            offset: Byte offset from start of file.
-            data: Data to write.
+            offset:
+                Byte offset from start of file.
+            data:
+                Data to write.
 
         """
         mv = self._mv
@@ -679,8 +696,10 @@ class BinaryFile:
         the memory map (and associated file resources/lock) alive.
 
         Parameters:
-            offset: Byte offset from start of file.
-            size: Number of bytes to read. If ``-1``, read to end of file.
+            offset:
+                Byte offset from start of file.
+            size:
+                Number of bytes to read. If ``-1``, read to end of file.
 
         """
         # hot path for small reads; regular streams reject bad arguments
@@ -704,8 +723,10 @@ class BinaryFile:
         """Read bytes from file at given offset into existing buffer.
 
         Parameters:
-            offset: Byte offset from start of file.
-            buffer: Flat, writable uint8 numpy array to read into.
+            offset:
+                Byte offset from start of file.
+            buffer:
+                Flat, writable NumPy array.
 
         Returns:
             Number of bytes read.
@@ -746,11 +767,12 @@ class BinaryFile:
         writable: bool = False,
         truncate: bool | None = False,
     ) -> NDArray[Any]:
-        """Read numpy array from file at given offset.
+        """Read NumPy array from file at given offset.
 
         For memory-mapped files, returned data are exposed directly as a
-        NumPy array view of the mapping (zero copy). Keeping that array alive
-        may keep the memory map (and associated file resources/lock) alive.
+        NumPy array view of the mapping (zero copy).
+        Keeping that array alive may keep the memory map (and associated file
+        resources/lock) alive.
 
         Parameters:
             offset:
@@ -760,7 +782,7 @@ class BinaryFile:
             dtype:
                 Array element type.
             copy:
-                If true, always return a detached copy in main memory.
+                Always return detached copy in main memory.
                 For memory-mapped files, bypass the direct-view fast path.
             writable:
                 By default, return read-only array from memory-mapped file.
@@ -769,7 +791,8 @@ class BinaryFile:
                 Has no effect for non-memory-mapped files (always writable).
             truncate:
                 Allow partial reads of array.
-                If None, log error on partial read.
+                If ``None``, log error on partial read.
+                If ``False``, raise ValueError on partial read.
 
         """
         dtype = numpy.dtype(dtype)
@@ -778,7 +801,7 @@ class BinaryFile:
         mv = self._mv
         if mv is not None:
             if offset < 0 or count < -1:
-                # slicing would silently misread; regular streams raise
+                # slicing would silently misread, regular streams raise
                 msg = f'{offset=} < 0 or {count=} < -1'
                 raise ValueError(msg)
             if count == -1:
@@ -796,7 +819,7 @@ class BinaryFile:
                 if not writable and array.flags.writeable:
                     array.flags.writeable = False
         elif count > -1:
-            # read directly; routing through _read_into adds per-call overhead
+            # read directly, routing through _read_into adds per-call overhead
             fh = self._fh
             nbytes = count * itemsize
             # do not allocate more than available for corrupted sizes
@@ -805,7 +828,7 @@ class BinaryFile:
             array = numpy.empty(count, dtype)
             with self._lock:
                 fh.seek(offset)
-                # array.data builds slow PEP 3118 format for structured dtypes
+                # array.data builds slow temporary format for structured dtypes
                 n = fh.readinto(array)  # type: ignore[attr-defined]
         else:
             if count < -1:
@@ -889,6 +912,7 @@ class BinaryFile:
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self._name!r}>'
 
@@ -897,18 +921,20 @@ class BinaryFile:
 class LifFile(BinaryFile):
     """Leica image file (LIF, LOF, XLIF, XLEF, XLCF, XLLF, and LIFEXT).
 
-    ``LifFile`` instances are not thread-safe. All attributes are read-only.
+    LifFile instances are not thread-safe. Attributes are read-only unless
+    the corresponding property defines a setter.
 
-    ``LifFile`` instances must be closed with :py:meth:`LifFile.close`,
-    which is automatically called when using the 'with' context manager.
+    LifFile instances must be closed with :py:meth:`LifFile.close`,
+    which is automatically called when using the ``with`` context manager.
 
     Parameters:
         file:
             Name of Leica image file or seekable binary stream.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
@@ -919,7 +945,8 @@ class LifFile(BinaryFile):
             Parent file, if any.
 
     Raises:
-        LifFileError: File is not a Leica image file or is corrupted.
+        LifFileError:
+            File is not a Leica image file or is corrupted.
 
     """
 
@@ -1062,7 +1089,11 @@ class LifFile(BinaryFile):
         elif xml_header.startswith('<LMSDataContainerEnhancedHeader'):
             self.type = LifFileType.LIFEXT
 
-        self.xml_element = ElementTree.fromstring(xml_header)  # noqa: S314
+        try:
+            self.xml_element = ElementTree.fromstring(xml_header)  # noqa: S314
+        except ElementTree.ParseError as exc:
+            msg = f'invalid XML header ({exc})'
+            raise LifFileError(msg) from exc
         del xml_header
 
         element = self.xml_element.find('./Element')
@@ -1103,7 +1134,10 @@ class LifFile(BinaryFile):
             while True:
                 try:
                     memblock = LifMemoryBlock(self)
-                except (OSError, LifFileError):
+                except OSError:
+                    break
+                except LifFileError as exc:
+                    logger().error(f'{self!r} {exc}')
                     break
                 self.memory_blocks[memblock.id] = memblock
 
@@ -1134,7 +1168,7 @@ class LifFile(BinaryFile):
 
     @property
     def datetime(self) -> datetime | None:
-        """File creation date from XML header."""
+        """File creation date from XML header, if any."""
         element = self.xml_element.find('./Element/Data/Experiment/TimeStamp')
         if element is None:
             return None
@@ -1150,7 +1184,7 @@ class LifFile(BinaryFile):
 
     @cached_property
     def children(self) -> tuple[LifFile, ...]:
-        """Children references in XLEF, XLCF, and XLLF files."""
+        """Child files referenced by XLEF, XLCF, and XLLF files."""
         dirname = self.dirname
         children: list[LifFile] = []
         parent: LifFile | None = self
@@ -1212,6 +1246,7 @@ class LifFile(BinaryFile):
             return xml.decode(XML_CODEC[xml[:4]])
         return xml.decode('utf-16-le')
 
+    @override
     def close(self) -> None:
         """Close file handle and free resources."""
         # Children always own their file handles.
@@ -1225,9 +1260,11 @@ class LifFile(BinaryFile):
         self._open_files.clear()
         super().close()
 
+    @override
     def __enter__(self) -> LifFile:
         return self
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -1256,8 +1293,6 @@ class LifFile(BinaryFile):
 
 class LifImageABC(ABC):
     """Base class for :py:class:`LifImage` and :py:class:`LifFlimImage`.
-
-    All attributes are read-only.
 
     Parameters:
         parent:
@@ -1296,8 +1331,6 @@ class LifImageABC(ABC):
     path: str
     """Path of image in image tree."""
 
-    _shape_stored: tuple[int, ...] | None
-
     def __init__(
         self,
         parent: LifFile,
@@ -1308,7 +1341,6 @@ class LifImageABC(ABC):
         self.parent = parent
         self.xml_element = xml_element
         self.path = path
-        self._shape_stored = None
 
     @property
     def is_flim(self) -> bool:
@@ -1328,12 +1360,12 @@ class LifImageABC(ABC):
     @cached_property
     @abstractmethod
     def dtype(self) -> numpy.dtype[Any]:
-        """Numpy data type of image array."""
+        """NumPy data type of image array."""
 
     @cached_property
     @abstractmethod
     def sizes(self) -> dict[str, int]:
-        """Map dimension names to lengths."""
+        """Mapping of dimension names to lengths."""
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -1385,7 +1417,7 @@ class LifImageABC(ABC):
     @cached_property
     @abstractmethod
     def attrs(self) -> dict[str, Any]:
-        """Image metadata from XML elements."""
+        """Selected image metadata from XML elements."""
 
     @cached_property
     def parent_image(self) -> LifImageABC | None:
@@ -1447,7 +1479,7 @@ class LifImageABC(ABC):
 
     @property
     def timestamps(self) -> NDArray[numpy.datetime64] | None:
-        """Time stamps of frames from TimeStampList XML element, if any."""
+        """Timestamps of frames from TimeStampList XML element, if any."""
         return None
 
     @property
@@ -1461,39 +1493,34 @@ class LifImageABC(ABC):
         *,
         out: OutputType = None,
     ) -> NDArray[Any]:
-        """Return image data as array.
+        """Return image data as NumPy array.
 
         Dimensions are returned in order stored in file.
 
         Parameters:
             out:
-                Specifies where to copy image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, directly memory-map the image data in the
-                file if possible; else create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of :py:attr:`shape` and :py:attr:`dtype`.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            :
-                Image data as numpy array.
+            Image data.
 
         """
 
     def asxarray(self, **kwargs: Any) -> DataArray:
-        """Return image data as xarray.
+        """Return image and selected metadata as xarray DataArray.
 
         Dimensions are returned in order stored in file.
 
         Parameters:
-            **kwargs: Optional arguments to :py:meth:`asarray`.
+            **kwargs:
+                Arguments passed to :py:meth:`asarray`.
 
         Returns:
-            :
-                Image data and select metadata as xarray DataArray.
+            Image data and selected metadata.
 
         """
         from xarray import DataArray
@@ -1506,6 +1533,7 @@ class LifImageABC(ABC):
             attrs=self.attrs,
         )
 
+    @override
     def __repr__(self) -> str:
         # TODO: make columns configurable?
         # such that it can be set to os.get_terminal_size().columns
@@ -1526,6 +1554,7 @@ class LifImageABC(ABC):
             prefix += '…/'
         return r
 
+    @override
     def __str__(self) -> str:
         def _get_attr_str(name: str) -> str | None:
             try:
@@ -1550,9 +1579,29 @@ class LifImageABC(ABC):
 class LifImage(LifImageABC):
     """Regular image.
 
-    Defined by XML Element with Data/Image child.
+    Defined by XML element with Data/Image child.
+
+    Parameters:
+        parent:
+            Underlying LIF file.
+        xml_element:
+            XML element of image.
+        path:
+            Path of image in image tree.
 
     """
+
+    _row_stride: int | None
+
+    def __init__(
+        self,
+        parent: LifFile,
+        xml_element: ElementTree.Element,
+        path: str,
+        /,
+    ) -> None:
+        super().__init__(parent, xml_element, path)
+        self._row_stride = None
 
     @cached_property
     def _dimensions(self) -> tuple[LifDimension, ...]:
@@ -1567,7 +1616,7 @@ class LifImage(LifImageABC):
             dim_id = int(dim.attrib['DimID'])
             label = DIMENSION_ID.get(dim_id, '?')
             if label in labels:
-                logger().warning(f'duplicate dimension {label!r}')
+                logger().warning(f'{self!r} duplicate dimension {label!r}')
                 label = f'{label}{i}'
             labels.add(label)
             dimensions.append(
@@ -1798,7 +1847,6 @@ class LifImage(LifImageABC):
             }
 
         sizes = {}
-        sizes_stored = {}
         stride = self.dtype.itemsize
         ch = 0
         for i, dim in enumerate(reversed(self._dimensions)):
@@ -1829,14 +1877,10 @@ class LifImage(LifImageABC):
                     dim.label == 'Y'
                     and 'X' in sizes
                     and 'S' in sizes
-                    and dim.bytes_inc % (sizes['S'] * self.dtype.itemsize) == 0
+                    and dim.bytes_inc > stride
                 ):
                     # account for stride-aligned RGB rows
-                    size = dim.bytes_inc // (sizes['S'] * self.dtype.itemsize)
-                    if size <= sizes['X']:
-                        msg = f'stored row length {size} <= {sizes["X"]=}'
-                        raise LifFileError(msg)
-                    sizes_stored['X'] = size
+                    self._row_stride = dim.bytes_inc
                 else:
                     msg = (
                         f'{dim.bytes_inc=} % {stride=} '
@@ -1849,11 +1893,6 @@ class LifImage(LifImageABC):
             ax = 'C' if 'C' not in sizes else f'C{ch}'
             sizes[ax] = nchannels
 
-        if sizes_stored:
-            self._shape_stored = tuple(
-                sizes_stored.get(dim, size)
-                for dim, size in reversed(sizes.items())
-            )
         return dict(reversed(list(sizes.items())))
 
     @override
@@ -1910,6 +1949,7 @@ class LifImage(LifImageABC):
         )
         return attrs
 
+    @override
     @cached_property
     def timestamps(self) -> NDArray[numpy.datetime64] | None:
         timestamp = self.xml_element.find('./Data/Image/TimeStampList')
@@ -1945,6 +1985,7 @@ class LifImage(LifImageABC):
             'datetime64[ms]'
         )
 
+    @override
     @cached_property
     def tilescan(self) -> LifTileScanInfo | None:
         tilescaninfo = self.xml_element.find(
@@ -1996,30 +2037,29 @@ class LifImage(LifImageABC):
 
         Parameters:
             out:
-                Specifies where to copy frame data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of compatible shape and dtype.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for frame data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
             **indices:
                 Global dimension indices using case-sensitive dimension codes.
                 Unspecified dimensions default to index 0.
                 Example: ``C=1, Z=2, T=0`` for channel 1, Z-plane 2, time 0.
 
         Returns:
-            :
-                Frame data as numpy array.
+            Frame data.
 
         Raises:
-            KeyError: If unknown dimension specified.
-            IndexError: If index is out of bounds.
+            KeyError:
+                If unknown dimension specified.
+            IndexError:
+                If index is out of bounds.
 
         """
         return self.frames._read_frame(out=out, **indices)
 
+    @override
     @cached_property
     def frames(self) -> LifImageFrames:
         """Interface for accessing individual image frames.
@@ -2050,27 +2090,24 @@ class LifImage(LifImageABC):
         mode: str = 'r',
         out: OutputType = None,
     ) -> NDArray[Any]:
-        """Return image data as array.
+        """Return image data as NumPy array.
 
         Dimensions are returned in order stored in file.
 
         Parameters:
             mode:
-                Memmap file open mode. The default is read-only.
+                Open mode for directly mapped image data.
+                By default, map the file read-only.
+                Use ``'r+'`` to allow writing to the mapped file.
             out:
-                Specifies where to copy image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, directly memory-map the image data in the
-                file if possible; else create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of :py:attr:`shape` and :py:attr:`dtype`.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            :
-                Image data as numpy array. RGB samples may not be contiguous.
+            Image data. RGB samples may not be contiguous.
 
         Notes:
             For advanced use cases, use the :py:attr:`frames` interface,
@@ -2080,18 +2117,10 @@ class LifImage(LifImageABC):
         # TODO: support gaps between samples, planes, or channels
         # TODO: support channels not starting at BytesInc 0
         # Data is currently read contiguously
-        shape = self.shape  # sets _shape_stored
-        if self._shape_stored is None:
-            data = self.memory_block.read_array(
-                shape, self.dtype, mode=mode, out=out
-            )
-        else:
-            # shape_stored differs from shape (e.g., stride-aligned rows)
-            # out must match _shape_stored or be None
-            data = self.memory_block.read_array(
-                self._shape_stored, self.dtype, mode=mode, out=out
-            )
-            data = data[tuple(slice(size) for size in shape)]
+        shape = self.shape  # sets _row_stride
+        data = self.memory_block.read_array(
+            shape, self.dtype, rowstride=self._row_stride, mode=mode, out=out
+        )
         if self._is_bgr and not self.memory_block.frames:
             # BGR to RGB. External frames are decoded as RGB
             if not data.flags.writeable:
@@ -2105,7 +2134,15 @@ class LifImage(LifImageABC):
 class LifFlimImage(LifImageABC):
     """FLIM/TCSPC histogram image.
 
-    Defined by XML Element with Data/SingleMoleculeDetection child.
+    Defined by XML element with Data/SingleMoleculeDetection child.
+
+    Parameters:
+        parent:
+            Underlying LIF file.
+        xml_element:
+            XML element of image.
+        path:
+            Path of image in image tree.
 
     """
 
@@ -2191,7 +2228,7 @@ class LifFlimImage(LifImageABC):
 
     @property
     def number_bins_in_period(self) -> int:
-        """Delay time in one period."""
+        """Number of TCSPC histogram bins in one period."""
         attrs = self.attrs['RawData']
         frequency = float(attrs['LaserPulseFrequency'])
         clock_period = float(attrs['ClockPeriod'])
@@ -2211,12 +2248,12 @@ class LifFlimImage(LifImageABC):
 
     @property
     def is_bidirectional(self) -> bool:
-        """Bidirectional scan mode."""
+        """Scan is bidirectional."""
         return bool(self.attrs['RawData']['BiDirectional'])
 
     @property
     def is_sinusoidal(self) -> bool:
-        """Sinusoidal scan mode."""
+        """Scan is sinusoidal."""
         return bool(self.attrs['RawData']['SinusCorrection'])
 
     @override
@@ -2229,37 +2266,33 @@ class LifFlimImage(LifImageABC):
         dtime: int | None = None,
         out: OutputType = None,
     ) -> NDArray[Any]:
-        """Return image data as array.
+        """Return image data as NumPy array.
 
         Dimensions are returned in order stored in file.
 
         Parameters:
             dtype:
                 Unsigned integer type of image histogram array.
-                The default is ``uint16``. Increase the bit depth to avoid
-                overflows when integrating.
+                Defaults to ``uint16``.
+                Increase the bit depth to avoid overflows when integrating.
             frame:
                 If < 0, integrate time axis, else return specified frame.
             channel:
                 If < 0, integrate channel axis, else return specified channel.
             dtime:
-                Specifies number of bins in image histogram.
+                Number of bins in image histogram.
                 If 0, return :py:attr:`number_bins_in_period` bins.
                 If < 0, integrate delay time axis.
                 If > 0, return up to specified bin.
             out:
-                Specifies where to copy image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of :py:attr:`shape` and :py:attr:`dtype`.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         Returns:
-            :
-                Image data as numpy array.
+            Image data.
 
         """
         fmt = self.attrs['RawData']['Format']
@@ -2269,7 +2302,7 @@ class LifFlimImage(LifImageABC):
 
 @final
 class LifImageFrames:
-    """Interface for accessing individual image frames in LifImage.
+    """Interface for accessing individual image frames in Leica image file.
 
     A mapping and sequence-like interface providing memory-efficient,
     frame-level access to higher dimensional image data with per-dimension
@@ -2282,7 +2315,7 @@ class LifImageFrames:
 
     Parameters:
         image:
-            Parent LifImage instance.
+            Image to access frames of.
         **selection:
             Per-dimension selection using case-sensitive codes.
 
@@ -2292,8 +2325,10 @@ class LifImageFrames:
             - ``None``: Iterate all indices.
 
     Raises:
-        KeyError: If unknown dimension specified.
-        ValueError: If frame dimension (for example, Y, X, S) specified.
+        KeyError:
+            If unknown dimension specified.
+        ValueError:
+            If frame dimension (for example, Y, X, S) specified.
 
     """
 
@@ -2339,10 +2374,11 @@ class LifImageFrames:
                 - ``None``: Iterate all indices.
 
         Returns:
-            New LifImageFrames instance.
+            New frames selection.
 
         Raises:
-            ValueError: If called on instance with existing selection.
+            ValueError:
+                If called on instance with existing selection.
 
         """
         if not selection:
@@ -2356,7 +2392,7 @@ class LifImageFrames:
 
     @cached_property
     def _info(self) -> LifImageFramesInfo:
-        """Private cached information used repeatedly."""
+        """Cached information used repeatedly."""
         image = self._image
         frame_dims = set(self.frame_sizes.keys())
 
@@ -2467,7 +2503,7 @@ class LifImageFrames:
                 Global dimension indices (unspecified default to 0).
 
         Returns:
-            Frame data as numpy array.
+            Frame data.
 
         """
         image = self._image
@@ -2570,19 +2606,18 @@ class LifImageFrames:
             msg = 'memory block has no offset and no frames'
             raise ValueError(msg)
 
-        stored_shape = frame_shape
-        if image._shape_stored is not None:
-            # stride-aligned rows: read padded frame and crop
-            stored = dict(zip(image.dims, image._shape_stored, strict=True))
-            stored_shape = tuple(stored[d] for d in self.frame_sizes)
-        data = image.parent._read_array(
-            memblock.offset + offset, product(stored_shape), dtype
+        if isinstance(out, str) and out == 'memmap':
+            # frames never map the LIF file directly
+            out = create_output(out, frame_shape, dtype)
+        result = memblock.read_array(
+            frame_shape,
+            dtype,
+            offset=offset,
+            rowstride=image._row_stride,
+            out=out,
         )
-        data = data.reshape(stored_shape)
-        if stored_shape != frame_shape:
-            data = data[tuple(slice(size) for size in frame_shape)]
-        result = create_output(out, frame_shape, dtype)
-        result[:] = data
+        if not result.flags.writeable:
+            result = result.copy()
         if image._is_bgr:
             result[:] = result[..., ::-1]  # BGR to RGB
         return result
@@ -2656,8 +2691,7 @@ class LifImageFrames:
                 dim.label == 'Y'
                 and 'X' in frame_labels
                 and 'S' in frame_labels
-                and dim.bytes_inc % (image.sizes['S'] * image.dtype.itemsize)
-                == 0
+                and image._row_stride is not None
             ):
                 # account for stride-aligned RGB rows (padding at end of rows)
                 frame_labels.append(dim.label)
@@ -2717,7 +2751,7 @@ class LifImageFrames:
 
     @property
     def sizes(self) -> dict[str, int]:
-        """Map dimension names to lengths.
+        """Mapping of dimension names to lengths.
 
         Including selected and frame dimensions.
 
@@ -2783,7 +2817,7 @@ class LifImageFrames:
         """Return iterator over ND indices (tuples).
 
         Yields:
-            ND index tuples for each frame in the selection.
+            Index of each frame in selection.
 
         """
         yield from itertools.product(
@@ -2796,7 +2830,7 @@ class LifImageFrames:
         Equivalent to iterating over the sequence directly.
 
         Yields:
-            Frame data as numpy arrays.
+            Data of each frame.
 
         """
         return iter(self)
@@ -2805,8 +2839,7 @@ class LifImageFrames:
         """Return iterator over (ND index, frame) pairs.
 
         Yields:
-            Tuples of (index, frame) where index is an ND tuple and
-            frame is the corresponding numpy array.
+            Index and data of each frame.
 
         """
         for key in self.keys():
@@ -2821,7 +2854,7 @@ class LifImageFrames:
 
         Parameters:
             key:
-                Linear index (int) or ND index (tuple).
+                Linear or ND index of frame.
             default:
                 Value to return if key not found.
 
@@ -2835,7 +2868,7 @@ class LifImageFrames:
             return default
 
     def asarray(self, *, out: OutputType = None) -> NDArray[Any]:
-        """Return selected frames as single array.
+        """Return selected frames as single NumPy array.
 
         Parameters:
             out:
@@ -2851,14 +2884,14 @@ class LifImageFrames:
         return result
 
     def asxarray(self, **kwargs: Any) -> DataArray:
-        """Return selected frames as xarray.
+        """Return selected frames as xarray DataArray.
 
         Parameters:
-            **kwargs: Optional arguments to :py:meth:`asarray`.
+            **kwargs:
+                Arguments passed to :py:meth:`asarray`.
 
         Returns:
-            :
-                Image data and metadata of selected frames as xarray DataArray.
+            Image data and metadata of selected frames.
 
         """
         from xarray import DataArray
@@ -2882,16 +2915,17 @@ class LifImageFrames:
 
         Parameters:
             linear_index:
-                Linear index (0 to len-1).
+                Linear index in range 0 to ``len(self) - 1``.
             global_:
                 If ``True``, return global (absolute) indices.
                 If ``False``, return local (selection-relative) indices.
 
         Returns:
-            ND index as tuple, excluding frame dimensions.
+            ND index excluding frame dimensions.
 
         Raises:
-            IndexError: If linear_index is out of bounds.
+            IndexError:
+                If ``linear_index`` is out of bounds.
 
         """
         info = self._info
@@ -2935,18 +2969,20 @@ class LifImageFrames:
 
         Parameters:
             nd_index:
-                ND index as tuple, excluding frame dimensions.
+                ND index excluding frame dimensions.
             global_:
-                If ``True``, nd_index contains global (absolute) indices.
-                If ``False``, nd_index contains local (selection-relative)
-                indices.
+                If ``True``, ``nd_index`` contains global (absolute) indices.
+                If ``False``, ``nd_index`` contains local
+                (selection-relative) indices.
 
         Returns:
             Linear index.
 
         Raises:
-            ValueError: If nd_index has wrong length.
-            IndexError: If any index is out of bounds.
+            ValueError:
+                If ``nd_index`` has wrong length.
+            IndexError:
+                If any index is out of bounds.
 
         """
         info = self._info
@@ -3008,14 +3044,16 @@ class LifImageFrames:
 
         Parameters:
             key:
-                Linear index (int) or ND index (tuple of int).
+                Linear or ND index of frame.
 
         Returns:
-            Frame data as numpy array.
+            Frame data.
 
         Raises:
-            IndexError: If key is out of bounds.
-            TypeError: If key has wrong type.
+            IndexError:
+                If ``key`` is out of bounds.
+            TypeError:
+                If ``key`` has wrong type.
 
         """
         info = self._info
@@ -3067,7 +3105,7 @@ class LifImageFrames:
         return self._read_frame(out=None, **global_indices)
 
     def __len__(self) -> int:
-        """Number of frames in selection."""
+        """Return number of frames in selection."""
         return self._info.length
 
     def __iter__(self) -> Iterator[NDArray[Any]]:
@@ -3216,13 +3254,17 @@ class LifImageSeries(Sequence[LifImageABC]):
 
         Parameters:
             key:
-                Regular expression pattern to match str of LifImage attribute.
+                Regular expression to search for in attribute value.
             attr:
-                LifImage attribute to match against (default: ``'path'``).
+                Name of image attribute to search.
             flags:
                 Regular expression flags.
             default:
-                Value to return if no image with matching attribute found.
+                Value to return if no image matches.
+
+        Returns:
+            First image with matching attribute pattern,
+            or ``None`` if no match is found.
 
         """
         pattern = re.compile(key, flags=flags)
@@ -3244,11 +3286,14 @@ class LifImageSeries(Sequence[LifImageABC]):
 
         Parameters:
             key:
-                Regular expression pattern to match str of LifImage attribute.
+                Regular expression to search for in attribute value.
             attr:
-                LifImage attribute to match against (default: ``'path'``).
+                Name of image attribute to search.
             flags:
                 Regular expression flags.
+
+        Returns:
+            Images with matching attribute pattern.
 
         """
         pattern = re.compile(key, flags=flags)
@@ -3267,9 +3312,18 @@ class LifImageSeries(Sequence[LifImageABC]):
     ) -> LifImageABC:
         """Return image at index or first image with path matching pattern.
 
+        Parameters:
+            key:
+                Index or regular expression to search for in image path.
+
+        Returns:
+            Image at index or first image with matching path.
+
         Raises:
-            IndexError: if integer index out of range.
-            KeyError: if no image with matching path pattern found.
+            IndexError:
+                If integer index is out of range.
+            KeyError:
+                If no image with matching path pattern is found.
 
         """
         if isinstance(key, int | numpy.integer):
@@ -3297,9 +3351,11 @@ class LifImageSeries(Sequence[LifImageABC]):
     def __iter__(self) -> Iterator[LifImageABC]:
         return iter(self._images.values())
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} len={len(self._images)}>'
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -3346,7 +3402,8 @@ class LifMemoryBlock:
     """Object memory block.
 
     Parameters:
-        parent: Underlying LIF file.
+        parent:
+            Underlying LIF file.
 
     """
 
@@ -3430,8 +3487,8 @@ class LifMemoryBlock:
         elif parent.version == 1:
             fmtstr = '<IIBIBI'
         else:
-            msg = f'invalid memory block {parent.version=}'
-            raise ValueError(msg)
+            msg = f'unsupported LIF version={parent.version}'
+            raise LifFileError(msg)
 
         fh = parent.filehandle
         size = struct.calcsize(fmtstr)
@@ -3485,9 +3542,9 @@ class LifMemoryBlock:
         Parameters:
             copy:
                 Return detached bytes copy.
-                If False, return a zero-copy ``memoryview`` for memory-mapped
-                files, a ``bytearray`` for external frame blocks, or ``bytes``
-                otherwise.
+                If ``False``, return a zero-copy ``memoryview`` for
+                memory-mapped files, a ``bytearray`` for external frame
+                blocks, or ``bytes`` otherwise.
 
         Returns:
             Memory block data.
@@ -3518,7 +3575,13 @@ class LifMemoryBlock:
         return bytes(buffer) if copy else buffer
 
     def readinto(self, buffer: NDArray[Any], /) -> None:
-        """Read memory block from file into contiguous ndarray."""
+        """Read memory block from file into contiguous NumPy array.
+
+        Parameters:
+            buffer:
+                Contiguous array to read into.
+
+        """
         if not buffer.flags.c_contiguous:
             msg = 'buffer must be contiguous'
             raise ValueError(msg)
@@ -3544,6 +3607,8 @@ class LifMemoryBlock:
         shape: tuple[int, ...],
         dtype: DTypeLike,
         *,
+        offset: int | None = None,
+        rowstride: int | None = None,
         mode: str = 'r',
         out: OutputType = None,
     ) -> NDArray[Any]:
@@ -3554,67 +3619,138 @@ class LifMemoryBlock:
                 Shape of array to read.
             dtype:
                 Data type of array to read.
+            offset:
+                Byte offset of array in memory block.
+                By default, read from start of memory block and log
+                warning if array size differs from memory block size.
+            rowstride:
+                Number of bytes between starts of consecutive rows.
+                A row spans the last two dimensions of ``shape``.
+                Rows may be padded. The last row need not be.
+                By default, rows are contiguous.
             mode:
-                Memmap file open mode. The default is read-only.
+                Open mode for directly mapped array data.
+                By default, map the file read-only.
+                Use ``'r+'`` to allow writing to the mapped file.
             out:
-                Specifies where to copy image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, directly memory-map the image data in the
-                file if possible; else create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of ``shape`` and ``dtype``.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
+
+        Returns:
+            Array data. Arrays mapped from file may not be contiguous.
+
+        Raises:
+            ValueError:
+                Array exceeds memory block or ``rowstride`` is invalid.
 
         """
         dtype = numpy.dtype(dtype)
-        nbytes = product(shape) * dtype.itemsize
-        if nbytes > self.size:
-            msg = f'array size={nbytes} > memory block size={self.size}'
+        shape = tuple(shape)
+        itemsize = dtype.itemsize
+        start = 0 if offset is None else offset
+        nbytes = product(shape) * itemsize
+        size = nbytes  # bytes spanned in memory block
+        stored = nbytes  # bytes spanned including padding of last row
+        strides: tuple[int, ...] | None = None
+
+        if rowstride is not None:
+            if len(shape) < 2:
+                msg = f'{rowstride=} requires at least two dimensions'
+                raise ValueError(msg)
+            row_nbytes = shape[-2] * shape[-1] * itemsize
+            if rowstride < row_nbytes:
+                msg = f'{rowstride=} < row size={row_nbytes}'
+                raise ValueError(msg)
+            if rowstride > row_nbytes:
+                nrows = product(shape[:-2])
+                stored = nrows * rowstride
+                size = stored - rowstride + row_nbytes if nrows else 0
+                strides = (shape[-1] * itemsize, itemsize)
+                stride = rowstride
+                for n in reversed(shape[:-2]):
+                    strides = (stride, *strides)
+                    stride *= n
+
+        if start < 0 or start + size > self.size:
+            msg = (
+                f'array size={size} at offset={start} '
+                f'> memory block size={self.size}'
+            )
             raise ValueError(msg)
-        if nbytes != self.size:
-            logger().warning(f'{self!r} != array size={nbytes}')
+        if offset is None and stored != self.size:
+            logger().warning(
+                f'{self!r} '
+                f'memory block size={self.size} != array size={stored}'
+            )
 
         fh = self.parent.filehandle
 
         if isinstance(out, str) and out == 'memmap' and self.offset > 0:
-            return numpy.memmap(  # type: ignore[no-any-return]
+            if strides is None:
+                return numpy.memmap(  # type: ignore[no-any-return]
+                    fh,  # type: ignore[call-overload]
+                    dtype=dtype,
+                    mode=mode,
+                    offset=self.offset + start,
+                    shape=shape,
+                    order='C',
+                )
+            raw = numpy.memmap(
                 fh,  # type: ignore[call-overload]
-                dtype=dtype,
+                dtype=numpy.uint8,
                 mode=mode,
-                offset=self.offset,
-                shape=shape,
-                order='C',
+                offset=self.offset + start,
+                shape=(size,),
             )
+            return numpy.ndarray(shape, dtype, buffer=raw, strides=strides)
 
-        if (
-            out is None
-            and self.parent.type == LifFileType.XLIF
-            and len(self.frames) == 1
-        ):
-            # avoid copy single frame to output array
-            data = self.frames[0].imread(self.parent.dirname)
-            # create view in case float16 are stored as uint16 in TIFF
-            return data.view(dtype).reshape(shape)
+        if out is None and strides is None:
+            if self.offset >= 0:
+                return self.parent._read_array(
+                    self.offset + start, product(shape), dtype
+                ).reshape(shape)
+            if self.parent.type == LifFileType.XLIF and len(self.frames) == 1:
+                # avoid copy single frame to output array
+                data = self.frames[0].imread(self.parent.dirname)
+                data = data.reshape(-1).view(numpy.uint8)
+                # create view in case float16 are stored as uint16 in TIFF
+                return data[start : start + nbytes].view(dtype).reshape(shape)
 
-        if out is None and self.offset >= 0:
-            return self.parent._read_array(
-                self.offset, product(shape), dtype
-            ).reshape(shape)
+        if out is None and strides is not None and self.parent.memmapped:
+            raw = self.parent._read_array(
+                self.offset + start, size, numpy.uint8
+            )
+            return numpy.ndarray(shape, dtype, buffer=raw, strides=strides)
 
         data = create_output(out, shape, dtype)
-        if data.nbytes != nbytes:
-            msg = 'size mismatch'
-            raise ValueError(msg)
-
-        self.readinto(data)
+        if strides is None and self.offset >= 0 and data.flags.c_contiguous:
+            buffer = data.reshape(-1).view(numpy.uint8)
+            n = self.parent._read_into(self.offset + start, buffer)
+            if n != nbytes:
+                msg = f'read {n} bytes, expected {nbytes}'
+                raise OSError(msg)
+        elif strides is None and start == 0 and nbytes == self.size:
+            self.readinto(data)
+        else:
+            if self.offset >= 0:
+                raw = self.parent._read_array(
+                    self.offset + start, size, numpy.uint8
+                )
+            else:
+                raw = numpy.empty(self.size, numpy.uint8)
+                self.readinto(raw)
+                raw = raw[start : start + size]
+            data[:] = numpy.ndarray(shape, dtype, buffer=raw, strides=strides)
 
         if out is not None and hasattr(out, 'flush'):
             out.flush()
 
         return data
 
+    @override
     def __repr__(self) -> str:
         frames = f' frames={len(self.frames)}' if len(self.frames) > 0 else ''
         id_or_type = f'{self.id!r}' if self.id else self.type.name.lower()
@@ -3664,8 +3800,13 @@ class LifMemoryFrame:
         """Return image frame from file.
 
         Parameters:
-            dirname: Directory name of parent file.
-            **kwargs: Optional arguments to image reader function.
+            dirname:
+                Directory name of parent file.
+            **kwargs:
+                Arguments passed to image reader function.
+
+        Returns:
+            Image frame data.
 
         """
         ext = os.path.splitext(self.file)[1].lower()
@@ -3689,6 +3830,7 @@ class LifMemoryFrame:
                 raise ValueError(msg)
         return im
 
+    @override
     def __repr__(self) -> str:
         return (
             f'<{self.__class__.__name__} {self.file!r} '
@@ -3701,7 +3843,7 @@ class LifChannel:
     """Attributes of Image/ChannelDescription XML element."""
 
     dtype: numpy.dtype[Any]
-    """Numpy dtype from data_type and resolution."""
+    """NumPy dtype from data_type and resolution."""
 
     data_type: int
     """Data type, integer (0) or float (1)."""
@@ -3789,16 +3931,16 @@ class LifRawData:
     """Clock period of the FCS counter in s."""
 
     frame_repetitions_marked: bool
-    """Frames completed when number photons detected."""
+    """Frames completed when number of photons detected."""
 
-    pixel_time: str
+    pixel_time: float
     """Pixel dwell time in s."""
 
     bi_directional: bool
-    """Bi-directional scan."""
+    """Scan is bidirectional."""
 
     sequential_mode: bool
-    """Sequential mode."""
+    """Sequential mode is enabled."""
 
 
 @dataclass(slots=True, frozen=True)
@@ -3939,40 +4081,51 @@ def create_output(
     suffix: str | None = None,
     fillvalue: ArrayLike | None = None,
 ) -> NDArray[Any] | numpy.memmap[Any, Any]:
-    """Return NumPy array where data of shape and dtype can be copied.
+    """Return NumPy array of shape and dtype for writing data into.
 
     Parameters:
         out:
-            Kind of array of ``shape`` and ``dtype`` to return:
+            Destination used for returned array.
 
-                ``None``:
-                    Return new array.
-                ``numpy.ndarray``:
-                    Return view of existing array.
-                ``'memmap'`` or ``'memmap:tempdir'``:
-                    Return memory-map to array stored in temporary binary file.
-                ``str`` or open file:
-                    Return memory-map to array stored in specified binary file.
+            - ``None``:
+              Return new array.
+            - ``numpy.ndarray``:
+              Return view of existing array.
+            - ``'memmap'`` or ``'memmap:<dir>'``:
+              Return memory-map to array stored in temporary binary file
+              in the system temporary directory or in ``<dir>``.
+            - ``str`` or open file:
+              Return memory-map to array stored in specified binary file.
+
         shape:
             Shape of array to return.
+            If ``out`` is an existing array, it must be reshapable
+            to ``shape``.
         dtype:
             Data type of array to return.
-            If ``out`` is an existing array, ``dtype`` must be castable to its
-            data type.
+            If ``None``, use the NumPy default ``float64``.
+            If ``out`` is an existing array, ``dtype`` must be safely
+            castable to its data type.
         mode:
-            File mode to create memory-mapped array.
-            Default: ``'w+'``. Creates new or overwrites existing file for
-            reading and writing.
+            File mode for memory-mapped array, passed to ``numpy.memmap``.
+
+            - ``'w+'`` (default):
+              create or overwrite file for reading and writing.
+            - ``'r+'``: open existing file for reading and writing.
+            - ``'r'``: open file read-only.
+            - ``'c'``: open file copy-on-write.
+
+            Ignored if ``out`` is ``None`` or an existing array.
         suffix:
-            Suffix of ``NamedTemporaryFile`` if ``out`` is ``'memmap'``.
-            Default: ``'.memmap'``.
+            Temporary file suffix for memory-mapped output.
+            Defaults to ``'.memmap'``.
         fillvalue:
             Value to initialize output array.
             Must be broadcastable to ``shape``.
-            By default, return uninitialized array.
+            If ``None`` (default), leave the output uninitialized.
 
     Returns:
-        NumPy array or memory-mapped array of ``shape`` and ``dtype``.
+        Array of ``shape`` and ``dtype``, as view, new array, or memory-map.
 
     Raises:
         ValueError:
@@ -4021,7 +4174,7 @@ def create_output(
 def product(iterable: Iterable[int], /) -> int:
     """Return product of integers.
 
-    Like math.prod, but does not overflow with numpy arrays.
+    Like ``math.prod``, but does not overflow with NumPy arrays.
 
     """
     prod = 1
@@ -4038,13 +4191,15 @@ def case_sensitive_path(path: str, /) -> str:
     Results are cached for better performance.
 
     Parameters:
-        path: Path to check.
+        path:
+            Path to check.
 
     Returns:
         Path with correct case.
 
     Raises:
-        FileNotFoundError: Path does not exist or is not accessible.
+        FileNotFoundError:
+            Path does not exist or is not accessible.
 
     """
     if os.path.exists(path):
@@ -4079,15 +4234,19 @@ def xml2dict(
     """Return XML as dictionary.
 
     Parameters:
-        xml_element: XML element to convert.
-        sanitize: Remove prefix from etree Element.
-        prefix: Prefixes for dictionary keys.
-        exclude: Ignore element tags.
-        sep: Sequence separator.
+        xml_element:
+            XML element to convert.
+        sanitize:
+            Remove namespace prefix from element tags.
+        prefix:
+            Prefixes for dictionary keys.
+        exclude:
+            Element tags to ignore.
+        sep:
+            Sequence separator.
 
     Returns:
-        :
-            Dictionary representation of XML element.
+        Dictionary representation of XML element.
 
     """
     at, tx = prefix or ('', '')
@@ -4184,7 +4343,12 @@ def indent(*args: Any) -> str:
 
 
 def logger() -> logging.Logger:
-    """Return logger for liffile module."""
+    """Return logger for liffile module.
+
+    Returns:
+        Logger named ``'liffile'``.
+
+    """
     return logging.getLogger('liffile')
 
 
@@ -4201,11 +4365,19 @@ def askopenfilename(**kwargs: Any) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Command line usage main function.
+    """Run command line interface.
 
     Preview image and metadata in specified files or all files in directory.
 
     ``python -m liffile file_or_directory``
+
+    Parameters:
+        argv:
+            Command line arguments including program name.
+            By default, use ``sys.argv``.
+
+    Returns:
+        Exit status code, ``0`` for success.
 
     """
     from glob import glob
