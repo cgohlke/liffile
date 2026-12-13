@@ -7,6 +7,11 @@
 """Liffile package Setuptools script."""
 
 import os
+
+os.environ['SETUPTOOLS_SCM_IGNORE_VCS_ROOTS'] = os.path.realpath(
+    os.path.dirname(os.path.abspath(__file__))
+)
+
 import re
 import sys
 import sysconfig
@@ -20,7 +25,7 @@ LIMITED_API = os.environ.get('CG_LIMITED_API', '1').lower() in ('1', 'true')
 if LIMITED_API and not sysconfig.get_config_var('Py_GIL_DISABLED'):
     py_limited_api = True
     define_macros = [
-        ('Py_LIMITED_API', 0x030C0000),
+        ('Py_LIMITED_API', '0x030C0000'),
         ('CYTHON_LIMITED_API', '1'),
     ]
     options = {'bdist_wheel': {'py_limited_api': 'cp312'}}
@@ -80,7 +85,7 @@ if 'sdist' in sys.argv:
         fh.write(fix_docstring_examples(readme))
 
     license = search(
-        r'(# Copyright.*?(?:\r\n|\r|\n))(?:\r\n|\r|\n)+""',
+        r'(# Copyright.*?(?:\r\n|\r|\n))(?:\r\n|\r|\n)',
         code,
         re.MULTILINE | re.DOTALL,
     )
