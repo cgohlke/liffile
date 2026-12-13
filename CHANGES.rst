@@ -4,6 +4,16 @@
 Revisions
 =========
 
+2026.12.12
+
+- Fix reading RGB images with rows padded by less than one pixel.
+- Require unpadded out shape for stride-aligned RGB images (breaking).
+- Add offset and rowstride parameters to LifMemoryBlock.read_array.
+- Raise LifFileError for invalid XML headers.
+- Log error for unsupported LIF versions and corrupted memory block headers.
+- Update shared code.
+- Improve docstrings.
+
 2026.11.12
 
 - Fix infinite recursion on cyclic references in XLEF, XLCF, and XLLF files.
